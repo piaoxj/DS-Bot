@@ -570,6 +570,12 @@ export function install(rt) {
   /** @type {Map<string, {handle:any, queues:Map<string, {jobs:any[], retry?:any}>}>} */
   const runners = new Map()
   const statuses = new Map()
+  // Topic-based parallel sessions: each Feishu thread/topic gets its own Session
+  // so different topics can be processed concurrently (up to MAX_PARALLEL_TOPICS).
+  const topicSessions = new Map() // topicKey -> { sessionId, lastActive }
+  const sessionTopics = new Map() // sessionId -> topicKey
+  const MAX_PARALLEL_TOPICS = 8
+  const TOPIC_IDLE_MS = 30 * 60 * 1000 // 30 min idle → reclaim
   /** @type {Map<string, Map<string, {state:string, error?:string, at:number}>>} */
   const sendStatuses = new Map()
   const failedSends = new Map()
@@ -1339,7 +1345,8 @@ export function install(rt) {
   }
   const sendReply = (origin, body, { sessionId, botId, prefix = '' } = {}) => {
     const { conn, chatKey, chat, senderId, binding } = origin
-    const where = { key: chatKey, kind: chat.kind, title: chat.title }
+    const topicKey = sessionTopics.get(sessionId)
+    const where = { key: chatKey, kind: chat.kind, title: chat.title, ...(topicKey !== undefined ? { topicKey } : {}) }
     const stageKey = `${conn.id}:${chatKey}`
     const runner = runners.get(conn.id)
     const imageLinks = extractLocalMarkdownImages(body)
@@ -1406,6 +1413,38 @@ export function install(rt) {
     if (target?.botId !== undefined && rt.botOf(target.botId) !== undefined) return target
     if (target?.roomId !== undefined && rt.roomOf(target.roomId) !== undefined) return target
     return undefined
+  }
+
+  // Get or create a dedicated Session for one Feishu topic / thread.
+  // Returns the topic's sessionId, or undefined when at capacity (caller falls back).
+  const getOrCreateTopicSession = async (topicKey, conn, chat, bot, senderId) => {
+    const existing = topicSessions.get(topicKey)
+    if (existing !== undefined) {
+      existing.lastActive = Date.now()
+      return existing.sessionId
+    }
+    // Reclaim idle topic sessions
+    const now = Date.now()
+    for (const [key, entry] of topicSessions) {
+      if (now - entry.lastActive > TOPIC_IDLE_MS) {
+        sessionTopics.delete(entry.sessionId)
+        topicSessions.delete(key)
+      }
+    }
+    if (topicSessions.size >= MAX_PARALLEL_TOPICS) return undefined
+    try {
+      const sessionId = await rt.createSession(`${bot.name} · 话题`, { bot })
+      rt.chatOwners.set(sessionId, bot.id)
+      // Wire the IM origin so replies route back to this Feishu chat
+      const binding = bindingOf(conn, chat.key)
+      claimOrigin(sessionId, conn.id, chat.key, senderId, binding)
+      topicSessions.set(topicKey, { sessionId, lastActive: now })
+      sessionTopics.set(sessionId, topicKey)
+      return sessionId
+    } catch (error) {
+      rt.warn('ds-bot: topic session creation failed: %s', error)
+      return undefined
+    }
   }
 
   const rememberWeixinRequest = async (conn, requestId, chatKey, senderId) => {
@@ -1809,6 +1848,18 @@ export function install(rt) {
         return
       }
       const sessionId = target.botId ?? target.roomId
+      // Route to a topic-dedicated Session for parallel processing
+      let deliverTo = sessionId
+      if (target.botId !== undefined) {
+        const topicKey = String(msg.rootId ?? '').trim() !== ''
+          ? `thread:${msg.rootId}`
+          : `chat:${msg.chat.key}`
+        const bot = rt.botOf(target.botId)
+        if (bot !== undefined) {
+          const topicSid = await getOrCreateTopicSession(topicKey, conn, msg.chat, bot, msg.sender.id)
+          if (topicSid !== undefined) deliverTo = topicSid
+        }
+      }
       let requestId
       try {
         // The receipt has to sit on the Session that takes the message. A group's own
@@ -1844,7 +1895,7 @@ export function install(rt) {
         // The turn this starts belongs to this chat: its replies go back here and nowhere else.
         if (conn.platform === 'weixin') await rememberWeixinRequest(conn, requestId, msg.chat.key, msg.sender.id)
         else rememberRequest(requestId, conn, msg.chat.key, msg.sender.id)
-        const delivered = await rt.sendUser({ sessionId, content, requestId, mode: promptMode })
+        const delivered = await rt.sendUser({ sessionId: deliverTo, content, requestId, mode: promptMode })
         // Persist `conn.seenInbound` ONLY after the exact receiving DSH Session confirms
         // flush() === true (or a cold on-disk session already holds `requestId`), never by
         // resolving the logical Bot/room id whose foreground may have moved since prompt admission.

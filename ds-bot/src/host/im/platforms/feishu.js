@@ -157,6 +157,27 @@ export default {
     let botOpenId = ''
     // Split data frames reassemble by (sum, seq) until all parts arrive.
     const parts = new Map()
+    // Per-topic reply target: keyed by `${chatKey}:${topicKey}` for threads,
+    // or by `chatKey` for non-threaded messages. Replies land in the right thread.
+    const replyTargets = new Map()
+    const replyTargetKey = (chatKey, topicKey) => topicKey !== undefined && topicKey !== '' ? `${chatKey}:${topicKey}` : chatKey
+    // Add an emoji reaction to a message (e.g. "OnIt" while processing).
+    const react = async (messageId, emojiType) => {
+      if (messageId === '') return undefined
+      try {
+        const res = await rest(`/open-apis/im/v1/messages/${messageId}/reactions`, {
+          body: { reaction_type: { emoji_type: emojiType } },
+        })
+        return String(res?.data?.reaction_id ?? '')
+      } catch { return undefined }
+    }
+    // Remove a previously added reaction by its id.
+    const unreact = async (messageId, reactionId) => {
+      if (messageId === '' || reactionId === '') return
+      try {
+        await rest(`/open-apis/im/v1/messages/${messageId}/reactions/${reactionId}`, { method: 'DELETE' })
+      } catch { /* non-fatal */ }
+    }
 
     // Inbound downloads share the expiry check: a socket that only receives
     // still needs a live token. Callers wait on the one in-flight refresh —
@@ -239,6 +260,27 @@ export default {
           else env.log?.warn?.('ds-bot im: feishu %s download failed for %s', String(message.message_type), String(message.message_id ?? ''))
         }
         const sender = event.sender?.sender_id?.open_id ?? event.sender?.user_id ?? ''
+        // Record the reply target for this chat: prefer the thread root so replies
+        // stay inside the same Feishu topic / thread.
+        const msgChatKey = String(message.chat_id ?? '')
+        const msgRootId = String(message.root_id ?? '').trim()
+        const msgSelfId = String(message.message_id ?? '').trim()
+        const msgTopicKey = msgRootId !== '' ? `thread:${msgRootId}` : `msg:${msgSelfId}`
+        if (msgChatKey !== '' && msgSelfId !== '') {
+          replyTargets.set(replyTargetKey(msgChatKey, msgTopicKey), { replyTo: msgRootId !== '' ? msgRootId : msgSelfId })
+        }
+        // Mark the message as being processed so the sender sees progress.
+        let onItReactionId = ''
+        if (msgSelfId !== '') {
+          onItReactionId = await react(msgSelfId, 'OnIt') ?? ''
+          if (msgChatKey !== '' && onItReactionId !== '') {
+            const entry = replyTargets.get(msgChatKey)
+            if (entry !== undefined) {
+              entry.onItReactionId = onItReactionId
+              entry.reactedMsgId = msgSelfId
+            }
+          }
+        }
         await handlers.onMessage({
           chat: { key: String(message.chat_id ?? ''), kind: direct ? 'direct' : 'group', title: String(message.chat_id ?? '') },
           sender: { id: String(sender), name: String(sender) },
@@ -466,16 +508,29 @@ export default {
       send: async (chat, { text, buttons }) => {
         const chunks = chunkMarkdown(String(text ?? ''), TEXT_LIMIT)
         let messageId
+        const rKey = replyTargetKey(chat.key, chat.topicKey)
+        const target = replyTargets.get(rKey) ?? replyTargets.get(chat.key)
+        const replyTo = target?.replyTo ?? ''
         for (const [index, chunk] of chunks.entries()) {
           const interactive = buttons !== undefined && index === chunks.length - 1
-          const sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
-            body: {
-              receive_id: chat.key,
-              msg_type: interactive ? 'interactive' : 'text',
-              content: interactive ? card(chunk, buttons) : JSON.stringify({ text: chunk }),
-            },
-          })
+          const msgType = interactive ? 'interactive' : 'text'
+          const content = interactive ? card(chunk, buttons) : JSON.stringify({ text: chunk })
+          let sent
+          if (replyTo !== '') {
+            sent = await rest(`/open-apis/im/v1/messages/${replyTo}/reply`, {
+              body: { msg_type: msgType, content },
+            })
+          } else {
+            sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
+              body: { receive_id: chat.key, msg_type: msgType, content },
+            })
+          }
           messageId = String(sent?.data?.message_id ?? messageId ?? '')
+        }
+        // Reply delivered — clear the "OnIt" progress marker.
+        if (target?.onItReactionId !== undefined && target.onItReactionId !== '') {
+          void unreact(target.reactedMsgId ?? target.replyTo, target.onItReactionId)
+          target.onItReactionId = ''
         }
         return { messageId }
       },
@@ -500,13 +555,25 @@ export default {
           if (upload.status === 429) error.retryAfter = Number(upload.headers.get('retry-after'))
           throw error
         }
-        const sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
-          body: {
-            receive_id: chat.key,
-            msg_type: 'image',
-            content: JSON.stringify({ image_key: imageKey }),
-          },
-        })
+        const imgContent = JSON.stringify({ image_key: imageKey })
+        const imgRKey = replyTargetKey(chat.key, chat.topicKey)
+        const imgTarget = replyTargets.get(imgRKey) ?? replyTargets.get(chat.key)
+        const imgReplyTo = imgTarget?.replyTo ?? ''
+        let sent
+        if (imgReplyTo !== '') {
+          sent = await rest(`/open-apis/im/v1/messages/${imgReplyTo}/reply`, {
+            body: { msg_type: 'image', content: imgContent },
+          })
+        } else {
+          sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
+            body: { receive_id: chat.key, msg_type: 'image', content: imgContent },
+          })
+        }
+        // Image delivered — clear the "OnIt" progress marker.
+        if (imgTarget?.onItReactionId !== undefined && imgTarget.onItReactionId !== '') {
+          void unreact(imgTarget.reactedMsgId ?? imgTarget.replyTo, imgTarget.onItReactionId)
+          imgTarget.onItReactionId = ''
+        }
         return { messageId: String(sent?.data?.message_id ?? '') }
       },
       edit: async (chat, messageId, { text, buttons }) => {

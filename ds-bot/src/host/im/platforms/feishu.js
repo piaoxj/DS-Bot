@@ -265,12 +265,10 @@ export default {
         const msgChatKey = String(message.chat_id ?? '')
         const msgRootId = String(message.root_id ?? '').trim()
         const msgSelfId = String(message.message_id ?? '').trim()
-        const msgTopicKey = msgRootId !== '' ? `thread:${msgRootId}` : `msg:${msgSelfId}`
+        const msgTopicKey = msgRootId !== '' ? `thread:${msgRootId}` : `chat:${msgChatKey}`
         if (msgChatKey !== '' && msgSelfId !== '') {
           const entry = { replyTo: msgRootId !== '' ? msgRootId : msgSelfId }
           replyTargets.set(replyTargetKey(msgChatKey, msgTopicKey), entry)
-          // Also store under plain chatKey as fallback for non-topic-routed sends
-          replyTargets.set(msgChatKey, entry)
         }
         // Mark the message as being processed so the sender sees progress.
         let onItReactionId = ''

@@ -1433,8 +1433,20 @@ export function install(rt) {
     }
     if (topicSessions.size >= MAX_PARALLEL_TOPICS) return undefined
     try {
-      const sessionId = await rt.createSession(`${bot.name} · 话题`, { bot })
+      // Fork from the bot's main session to inherit model, tools, and context
+      let sessionId
+      const mainSession = rt.chatOf(bot.id)
+      if (mainSession !== undefined && typeof ctx.sessionController?.fork === 'function') {
+        try {
+          const res = await ctx.sessionController.fork({ sessionId: mainSession })
+          if (typeof res?.sessionId === 'string' && res.sessionId !== '') sessionId = res.sessionId
+        } catch { /* fall back to createSession */ }
+      }
+      if (sessionId === undefined) {
+        sessionId = await rt.createSession(`${bot.name} · 话题`, { bot })
+      }
       rt.chatOwners.set(sessionId, bot.id)
+      await rt.applyPermission(bot, sessionId, undefined).catch(() => {})
       // Wire the IM origin so replies route back to this Feishu chat
       const binding = bindingOf(conn, chat.key)
       claimOrigin(sessionId, conn.id, chat.key, senderId, binding)

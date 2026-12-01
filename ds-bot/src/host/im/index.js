@@ -1446,7 +1446,9 @@ export function install(rt) {
         sessionId = await rt.createSession(`${bot.name} · 话题`, { bot })
       }
       rt.chatOwners.set(sessionId, bot.id)
-      await rt.applyPermission(bot, sessionId, undefined).catch(() => {})
+      if (typeof rt.applyPermission === 'function') {
+        await rt.applyPermission(bot, sessionId, undefined).catch(() => {})
+      }
       // Wire the IM origin so replies route back to this Feishu chat
       const binding = bindingOf(conn, chat.key)
       claimOrigin(sessionId, conn.id, chat.key, senderId, binding)
@@ -1863,13 +1865,17 @@ export function install(rt) {
       // Route to a topic-dedicated Session for parallel processing
       let deliverTo = sessionId
       if (target.botId !== undefined) {
-        const topicKey = String(msg.rootId ?? '').trim() !== ''
-          ? `thread:${msg.rootId}`
-          : `chat:${msg.chat.key}`
-        const bot = rt.botOf(target.botId)
-        if (bot !== undefined) {
-          const topicSid = await getOrCreateTopicSession(topicKey, conn, msg.chat, bot, msg.sender.id)
-          if (topicSid !== undefined) deliverTo = topicSid
+        try {
+          const topicKey = String(msg.rootId ?? '').trim() !== ''
+            ? `thread:${msg.rootId}`
+            : `chat:${msg.chat.key}`
+          const bot = rt.botOf(target.botId)
+          if (bot !== undefined) {
+            const topicSid = await getOrCreateTopicSession(topicKey, conn, msg.chat, bot, msg.sender.id)
+            if (topicSid !== undefined) deliverTo = topicSid
+          }
+        } catch (error) {
+          rt.warn('ds-bot: topic routing failed, falling back to main session: %s', error)
         }
       }
       let requestId
